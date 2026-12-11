@@ -17,6 +17,11 @@ import java.util.List;
  * u8  count
  * repeat count: InstrumentDef
  * </pre>
+ *
+ * <p>读取时只信任首个 u16：版本与 {@link ChordChannels#PROTOCOL_VERSION} 不一致时
+ * 不再按本端格式解析后续字节（对端格式可能已变），而是整体跳过并返回
+ * {@link #isCompatible()} 为 false 的空载荷——由客户端拒绝启用演奏并提示更新，
+ * 而不是解码异常把玩家踢下线。
  */
 public final class SyncPayload {
 
@@ -36,14 +41,34 @@ public final class SyncPayload {
         }
     }
 
+    /** 版本是否与本端一致（不一致 = 乐器表为空，演奏应被禁用）。 */
+    public boolean isCompatible() {
+        return protocolVersion == ChordChannels.PROTOCOL_VERSION;
+    }
+
     public static SyncPayload read(DataInputStream in) throws IOException {
         int protocolVersion = in.readUnsignedShort();
+        if (protocolVersion != ChordChannels.PROTOCOL_VERSION) {
+            skipRemaining(in);
+            return new SyncPayload(protocolVersion, List.of());
+        }
         int count = in.readUnsignedByte();
         List<InstrumentDef> list = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
             list.add(InstrumentDef.read(in));
         }
         return new SyncPayload(protocolVersion, list);
+    }
+
+    /** 跳过流中剩余字节（版本不匹配时整包丢弃，保证上层编解码器认为已读完）。 */
+    private static void skipRemaining(DataInputStream in) throws IOException {
+        while (in.available() > 0) {
+            if (in.skipBytes(in.available()) <= 0) {
+                if (in.read() < 0) {
+                    return;
+                }
+            }
+        }
     }
 
     public byte[] toBytes() {
