@@ -26,8 +26,6 @@ public final class ChordHud {
         if (mc.player == null) {
             return;
         }
-        boolean holding = PlayState.isInstrument(mc.player.getMainHandItem());
-
         if (PlayState.isPlaying()) {
             var instrument = PlayState.currentInstrument();
             String title = instrument == null ? "Chord" : instrument.displayName + " · 演奏中";
@@ -65,8 +63,13 @@ public final class ChordHud {
             boolean active = PlayState.pedalHeld() || PlayState.octaveLatch() != 0 || midi != null;
             gui.centeredText(mc.font, hint, gui.guiWidth() / 2, gui.guiHeight() - 58,
                     active ? 0xFFA5D6A7 : 0xFF9E9E9E);
-        } else if (holding && !PlayState.serverSupported()) {
-            gui.centeredText(mc.font, "服务器未启用 Chord，无法演奏", gui.guiWidth() / 2, gui.guiHeight() - 70, 0xFFFF8A65);
+        } else if (!PlayState.serverSupported() && PlayState.isInstrument(mc.player.getMainHandItem())) {
+            // 只在服务器未启用 Chord 时才检查主手物品：支持 Chord 的服务器上空闲态零物品解析开销
+            if (PlayState.protocolMismatch()) {
+                gui.centeredText(mc.font, PlayState.protocolMismatchMessage(), gui.guiWidth() / 2, gui.guiHeight() - 70, 0xFFFF8A65);
+            } else {
+                gui.centeredText(mc.font, "服务器未启用 Chord，无法演奏", gui.guiWidth() / 2, gui.guiHeight() - 70, 0xFFFF8A65);
+            }
         }
     }
 

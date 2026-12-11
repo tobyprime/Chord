@@ -29,6 +29,9 @@ import java.util.List;
  * <p>功能键：auto_key 自动演奏（默认 G）、pedal_key 踏板（默认 K；双击切延音模式）、
  * latch_high_key / latch_low_key 高/低八度锁（默认 I / U；按一次锁定 ±12，
  * 锁定后按住鼠标修饰键叠加成高高/低低音）。
+ *
+ * <p>功能键显式解绑（配置页 Delete）存为 {@link #UNBOUND}（MC 自身的「未知键」键名），
+ * 与「缺省/空串 = 用默认键」区分开，保存后重启仍保持未绑定。
  */
 public final class ChordConfig {
 
@@ -36,6 +39,24 @@ public final class ChordConfig {
 
     /** 演奏键槽总数（默认前 8 槽预填三角洲音级布局）。 */
     public static final int MAX_SLOTS = 24;
+
+    /** 功能键显式「未绑定」的键名（= InputConstants.UNKNOWN 的名字，不匹配任何按键）。 */
+    public static final String UNBOUND = "key.keyboard.unknown";
+
+    /** 是否为显式解绑的功能键。 */
+    public static boolean isUnbound(String keyName) {
+        return UNBOUND.equals(keyName);
+    }
+
+    /** 键名 → HUD 短名（key.keyboard.k → K；未绑定 → 「—」）。 */
+    public static String shortKeyName(String keyName) {
+        if (keyName == null || keyName.isBlank() || isUnbound(keyName)) {
+            return "—";
+        }
+        return keyName.startsWith("key.keyboard.")
+                ? keyName.substring("key.keyboard.".length()).toUpperCase(java.util.Locale.ROOT)
+                : keyName;
+    }
 
     public static final class Slot {
         /** InputConstants 键名（"key.keyboard.z"）；null/空 = 未绑定。 */
@@ -93,15 +114,37 @@ public final class ChordConfig {
                 Files.writeString(file, defaultJson(), StandardCharsets.UTF_8);
                 return defaults();
             }
-            ChordConfig config = new Gson().fromJson(Files.readString(file, StandardCharsets.UTF_8), ChordConfig.class);
-            if (config == null) {
-                return defaults();
-            }
-            config.migrate();
-            return config;
+            return fromJson(Files.readString(file, StandardCharsets.UTF_8));
         } catch (Exception e) {
             LOGGER.warn("读取 chord.json 失败，使用默认键位: {}", e.toString());
             return defaults();
+        }
+    }
+
+    /** 解析 chord.json 文本并做旧版迁移（空文档 = 默认配置）。 */
+    static ChordConfig fromJson(String json) {
+        ChordConfig config = new Gson().fromJson(json, ChordConfig.class);
+        if (config == null) {
+            return defaults();
+        }
+        config.migrate();
+        return config;
+    }
+
+    /**
+     * 「恢复默认」的槽位部分：键位/半音回到默认布局，并清空所有显示名
+     * （labels 为配置页输入框的实时内容数组，可为 null）。
+     */
+    static void resetSlotsToDefaults(List<Slot> target, String[] labels) {
+        ChordConfig def = defaults();
+        for (int i = 0; i < target.size(); i++) {
+            Slot slot = target.get(i);
+            slot.key = i < def.slots.size() ? def.slots.get(i).key : null;
+            slot.semitone = i < def.slots.size() ? def.slots.get(i).semitone : 0;
+            slot.label = null;
+            if (labels != null && i < labels.length) {
+                labels[i] = "";
+            }
         }
     }
 
@@ -157,32 +200,41 @@ public final class ChordConfig {
         try {
             Path file = FabricLoader.getInstance().getConfigDir().resolve("chord.json");
             Files.createDirectories(file.getParent());
-            JsonObject root = new JsonObject();
-            root.addProperty("_说明", "Chord 客户端配置。游戏内按「演奏配置」键（默认 J，原版按键设置可改）可视化编辑，保存即生效；也可手动改本文件（需重启）。");
-            root.addProperty("_格式", "slots = 演奏键槽：key = 物理键（key.keyboard.z 风格，null=未绑定）、semitone = 相对乐器中心音的半音（-24~32，如 12=高1）、label = HUD 显示名（可省略）。鼠标左/右/中修饰键（降八度/升八度/升半音）对所有槽叠加。功能键 auto_key=自动演奏(G)、pedal_key=踏板(K，双击切延音模式)、latch_high_key/latch_low_key=高/低八度锁(I/U，锁定后按住鼠标修饰=高高/低低音)。");
-            root.addProperty("_示例槽位", "钢琴半音阶：key.keyboard.z=0、key.keyboard.s=1、key.keyboard.x=2 …（第 9 槽起照此填）");
-            JsonArray array = new JsonArray();
-            for (Slot slot : slots) {
-                JsonObject entry = new JsonObject();
-                if (slot.key != null && !slot.key.isBlank()) {
-                    entry.addProperty("key", slot.key);
-                }
-                entry.addProperty("semitone", slot.semitone);
-                if (slot.label != null && !slot.label.isBlank()) {
-                    entry.addProperty("label", slot.label);
-                }
-                array.add(entry);
-            }
-            root.add("slots", array);
-            root.addProperty("auto_key", autoKey);
-            root.addProperty("pedal_key", pedalKey);
-            root.addProperty("latch_high_key", latchHighKey);
-            root.addProperty("latch_low_key", latchLowKey);
-            root.addProperty("midi_device", midiDevice);
-            Files.writeString(file, new GsonBuilder().setPrettyPrinting().create().toJson(root), StandardCharsets.UTF_8);
+            Files.writeString(file, toJson(), StandardCharsets.UTF_8);
         } catch (Exception e) {
             LOGGER.warn("保存 chord.json 失败: {}", e.toString());
         }
+    }
+
+    /** 序列化为 chord.json 文本（功能键为 null 时写默认键，显式解绑写 {@link #UNBOUND}）。 */
+    String toJson() {
+        JsonObject root = new JsonObject();
+        root.addProperty("_说明", "Chord 客户端配置。游戏内按「演奏配置」键（默认 J，原版按键设置可改）可视化编辑，保存即生效；也可手动改本文件（需重启）。");
+        root.addProperty("_格式", "slots = 演奏键槽：key = 物理键（key.keyboard.z 风格，null=未绑定）、semitone = 相对乐器中心音的半音（-24~32，如 12=高1）、label = HUD 显示名（可省略）。鼠标左/右/中修饰键（降八度/升八度/升半音）对所有槽叠加。功能键 auto_key=自动演奏(G)、pedal_key=踏板(K，双击切延音模式)、latch_high_key/latch_low_key=高/低八度锁(I/U，锁定后按住鼠标修饰=高高/低低音)；功能键填 key.keyboard.unknown = 不绑定。");
+        root.addProperty("_示例槽位", "钢琴半音阶：key.keyboard.z=0、key.keyboard.s=1、key.keyboard.x=2 …（第 9 槽起照此填）");
+        JsonArray array = new JsonArray();
+        for (Slot slot : slots) {
+            JsonObject entry = new JsonObject();
+            if (slot.key != null && !slot.key.isBlank()) {
+                entry.addProperty("key", slot.key);
+            }
+            entry.addProperty("semitone", slot.semitone);
+            if (slot.label != null && !slot.label.isBlank()) {
+                entry.addProperty("label", slot.label);
+            }
+            array.add(entry);
+        }
+        root.add("slots", array);
+        root.addProperty("auto_key", orDefault(autoKey, "key.keyboard.g"));
+        root.addProperty("pedal_key", orDefault(pedalKey, "key.keyboard.k"));
+        root.addProperty("latch_high_key", orDefault(latchHighKey, "key.keyboard.i"));
+        root.addProperty("latch_low_key", orDefault(latchLowKey, "key.keyboard.u"));
+        root.addProperty("midi_device", midiDevice == null ? "" : midiDevice);
+        return new GsonBuilder().setPrettyPrinting().create().toJson(root);
+    }
+
+    private static String orDefault(String keyName, String fallback) {
+        return keyName == null || keyName.isBlank() ? fallback : keyName;
     }
 
     private static String defaultJson() {

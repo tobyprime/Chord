@@ -26,18 +26,18 @@ tools/      资源包构建与采样复取脚本（gen-sounds-json、build-pack�
 
 | 文件 | 用途 | 放置位置 |
 |---|---|---|
-| `chord-fabric-<版本>.jar` | 演奏者客户端模组，**全版本合一**（1.21.11 / 26.2 / 26.3 一个文件，装模组时自动识别游戏版本） | `.minecraft/mods/` |
+| `chord-fabric-<版本>.jar` | 演奏者客户端模组，**全版本合一**（1.21.11 / 26.1.2 / 26.2 / 26.3 一个文件，装模组时自动识别游戏版本） | `.minecraft/mods/` |
 | `chord-fabric-mc<游戏版本>-<版本>.jar` | 同上，按游戏版本拆分的单版本包（与合一包二选一，同一游戏版本只装一个） | `.minecraft/mods/` |
 | `plugin-<版本>.jar` | 服务端 Folia/Paper 插件 | 服务器 `plugins/` |
 | `chord.zip` | 乐器采样资源包 | 服务端下发（见下文部署） |
 
 ## 构建（开发者）
 
-需要 JDK 25。多版本接线参照 Mcedia：共享源码在 `fabric/src/`，各版本差异以**文件级 overlay** 放在 `fabric/versions/<mc>/src/`（同名路径版本目录优先）；26.x 走 `build.fabric.gradle`（免重映射），1.21.x 走 `build.fabric.remap.gradle`（mojmap + remapJar）。新增支持版本 = 加一个 `fabric/versions/<mc>/gradle.properties`（必要时补 overlay）并在根 `gradle.properties` 的 `supported_mc_versions` 里登记。
+需要 JDK 25。多版本接线参照 Mcedia：共享源码在 `fabric/src/`，各版本差异以**文件级 overlay** 放在 `fabric/versions/<mc>/src/`（同名路径版本目录优先）；26.x 走 `build.fabric.gradle`（免重映射），1.21.x 走 `build.fabric.remap.gradle`（mojmap + remapJar）。26.x 之间的小 API 差异（如 26.1.x 的 `mc.screen` ↔ 26.2+ 的 `mc.gui.screen()`）收敛在 `McCompat` 运行时探测，保证 26.x 共用一份字节码。新增支持版本 = 加一个 `fabric/versions/<mc>/gradle.properties`（必要时补 overlay）并在根 `gradle.properties` 的 `supported_mc_versions` 里登记。
 
 ```bash
-./gradlew build                     # 全部版本 + 插件
-./gradlew :fabric-26.2:buildAndCollect :fabric-26.3:buildAndCollect :fabric-1.21.11:buildAndCollect
+./gradlew build                     # 全部版本 + 插件（含单测：protocol + 每个 MC 版本各跑一遍 fabric/src/test）
+./gradlew :fabric-26.1.2:buildAndCollect :fabric-26.2:buildAndCollect :fabric-26.3:buildAndCollect :fabric-1.21.11:buildAndCollect
                                     # 模组产物归拢到 build/libs/<mc>/chord-fabric-mc<mc>-<版本>.jar
 # 插件产物 plugin/build/libs/plugin-<版本>.jar（均含打包的 protocol）
 python tools/gen-sounds-json.py   # instruments.yml → 资源包 sounds.json（需 pyyaml）
