@@ -1,8 +1,9 @@
-// Chord 全版本合一 jar（allinone）：1.21.11 / 26.2 / 26.3 一个文件。
+// Chord 全版本合一 jar（allinone）：1.21.11 / 26.1.2 / 26.2 / 26.3 一个文件。
 //
 // 原理：jar 内携带两套版本化字节码——chord.v1211.client.*（1.21.x，intermediary
 // 命名，由 :fabric-1.21.11 的 remapJar 产出后提取）与 chord.v26.client.*（26.x，
-// 官方命名，26.2/26.3 共用同一套字节码——成立前提是共享源零跨版本内联常量），
+// 官方命名，26.1.2/26.2/26.3 共用同一套字节码——成立前提是共享源零跨版本内联常量、
+// 版本差异 API 一律经 McCompat 运行时探测），
 // 外加版本分发入口 chord.AllInOne 与 mixin 过滤插件 chord.AllInOneMixinGate。
 // 前提：:fabric-26.2 与 :fabric-1.21.11 已配置（evaluationDependsOn），共享
 // 源码在各自构建脚本里完成 mv 副本编译与 exportMvClasses 导出。
@@ -52,7 +53,7 @@ tasks.register('generateManifests') {
   "id": "chord",
   "version": "${modVersion}",
   "name": "Chord",
-  "description": "手持乐器，实时演奏；服务端插件负责广播，聆听者零安装。（全版本合一：1.21.11 / 26.2 / 26.3）",
+  "description": "手持乐器，实时演奏；服务端插件负责广播，聆听者零安装。（全版本合一：1.21.11 / 26.1.2 / 26.2 / 26.3）",
   "authors": ["Chord"],
   "license": "MIT",
   "environment": "client",
@@ -63,7 +64,7 @@ tasks.register('generateManifests') {
   "depends": {
     "fabricloader": ">=0.18.0",
     "fabric-api": "*",
-    "minecraft": [">=1.21.11 <1.22", ">=26.2 <26.4"]
+    "minecraft": [">=1.21.11 <1.22", ">=26.1 <26.4"]
   }
 }
 """
@@ -90,15 +91,13 @@ tasks.register('generateManifests') {
 }
 
 jar {
-    dependsOn(generateManifests,
-            v26.tasks.named('exportMvClasses'),
-            v1211.tasks.named('exportMvClasses'))
+    dependsOn(generateManifests)
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
     archiveFileName = "chord-fabric-${modVersion}.jar"
     from(sourceSets.main.output)                                  // 分发入口 + mixin 过滤插件
     from(resDir)                                                  // fabric.mod.json + 两份 mixin 配置
-    from(rootProject.file('build/allinone-classes/v26'))          // 26.x 套件（官方命名）
-    from(rootProject.file('build/allinone-classes/v1211'))        // 1.21.x 套件（intermediary 命名）
+    from(v26.tasks.named('exportMvClasses'))                      // 26.x 套件（官方命名）
+    from(v1211.tasks.named('exportMvClasses'))                    // 1.21.x 套件（intermediary 命名）
     from({ project(':protocol').extensions.getByType(org.gradle.api.tasks.SourceSetContainer)
             .getByName('main').output })                          // 共享协议模块（纯 Java）
     from(rootProject.file('fabric/src/main/resources/assets')) {

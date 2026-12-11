@@ -1,4 +1,5 @@
 {
   "key.categories.chord.instrument": "Chord Instruments",
-  "key.chord.config": "打开演奏配置（Open performance config）"
+  "key.chord.config": "Open performance config",
+  "chord.protocol_mismatch": "Chord protocol mismatch (client v%d / server v%d), please update the mod"
 }

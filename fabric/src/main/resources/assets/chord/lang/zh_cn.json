@@ -1,4 +1,5 @@
 {
   "key.categories.chord.instrument": "Chord 乐器",
-  "key.chord.config": "打开演奏配置"
+  "key.chord.config": "打开演奏配置",
+  "chord.protocol_mismatch": "Chord 协议版本不匹配（客户端 v%d / 服务端 v%d），请更新模组"
 }

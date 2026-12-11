@@ -6,16 +6,19 @@ import chord.protocol.NotePayload;
 import chord.protocol.PolyPayload;
 import chord.protocol.SyncPayload;
 import chord.protocol.score.Score;
+import chord.protocol.score.MidiConverter;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.CustomData;
 
-
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -24,9 +27,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -65,6 +66,45 @@ public final class PlayState {
      */
     static final long RETUNE_GRACE_MS = 150;
 
+    /**
+     * decay 乐器松键后的余音最多按此时长计入止音集合：采样早已自然衰减完，
+     * 不必在退出/闷音时再为它补发硬止音包（避免长时间演奏后一次性积攒几十条过期音符包）。
+     */
+    static final long SOUNDING_TTL_MS = 15_000;
+
+    /** 功能键未配置（启动注入前）的哨兵键码；与 InputConstants.UNKNOWN（显式解绑）同样不匹配任何按键。 */
+    static final int NO_KEY = Integer.MIN_VALUE;
+
+    /** 演奏态发往服务端的全部数据包出口（默认走网络；单测替换为记录器）。 */
+    interface Outbound {
+        void note(int instrumentId, int semitone, int velocity, int flags);
+
+        void pedal(boolean down);
+
+        void auto(int action, String title);
+
+        Outbound NETWORK = new Outbound() {
+            @Override
+            public void note(int instrumentId, int semitone, int velocity, int flags) {
+                ChordPayloads.sendNote(instrumentId, semitone, velocity, flags);
+            }
+
+            @Override
+            public void pedal(boolean down) {
+                ChordPayloads.sendPedal(down);
+            }
+
+            @Override
+            public void auto(int action, String title) {
+                ChordPayloads.sendAuto(action, title);
+            }
+        };
+    }
+
+    static Outbound outbound = Outbound.NETWORK;
+    /** true = 清理路径（断线/切子服）：只清本地状态，不再发包。 */
+    private static boolean outboundMuted;
+
     /** 一个可演奏的按键槽。 */
     public static final class KeySlot {
         /** 绑定的物理键（GLFW 键码；UNKNOWN = 未绑定）。 */
@@ -91,6 +131,8 @@ public final class PlayState {
     static KeySlot[] slots = new KeySlot[0];
 
     private static SyncPayload sync;
+    /** 最近一次被拒绝的服务端协议版本（-1 = 无不匹配）；HUD 与聊天提示用。 */
+    private static int mismatchedServerVersion = -1;
     /** 服务端下发的复音容量表（chord:poly，乐器 id → MIDI 单音收敛阈值）；旧服务端不发 = 空表走启发式。 */
     private static final Map<Integer, Integer> polyByInstrument = new HashMap<>();
     private static boolean playing;
@@ -106,18 +148,22 @@ public final class PlayState {
     /** 当前自动演奏的谱（MIDI 文件转换产物；0.7.15 起唯一来源，null = 未装载）。 */
     private static Score score;
     private static boolean autoPlaying;
-    /** 播放代次：stop/start 递增，旧调度任务凭此失效。 */
-    private static int autoRunId;
     private static long autoStartNanos;
     /** 已发 note-on 未发 note-off 的半音（stop 时补发 note-off）。 */
     private static final Set<Integer> autoActive = new HashSet<>();
-    private static final List<ScheduledFuture<?>> autoFutures = new ArrayList<>();
-    private static ScheduledExecutorService autoExec;
+    /** 单游标调度器（首次播放时懒建；空闲 30 秒后线程自动回收）。 */
+    private static AutoScheduler autoScheduler;
+    /** MIDI 文件异步载入代次：换曲/退出演奏态递增，过期的载入结果直接丢弃。 */
+    private static int loadToken;
     /**
-     * decay/sustain 乐器当前仍可听得见的半音集合（含按住与已松开的余音），
-     * 闷音键/退出演奏态时对这些半音发硬止音。
+     * decay/sustain 乐器当前仍可听得见的半音 → 最近一次发声时刻（含按住与已松开的余音），
+     * 闷音键/退出演奏态时对这些半音发硬止音（超过 {@link #SOUNDING_TTL_MS} 的余音视为已衰减）。
      */
-    private static final Set<Integer> sounding = new HashSet<>();
+    private static final Map<Integer, Long> sounding = new HashMap<>();
+    /** 最近一次发给服务端的有效踏板状态（null = 本次演奏尚未发送），连续相同状态不重复发包。 */
+    private static Boolean lastPedalSent;
+    /** 输入暂停中（打开界面 / 游戏窗口失焦）：只在状态切换边沿做一次释放。 */
+    private static boolean inputSuspended;
     /** 延音踏板键物理按住中（sustain 乐器）。 */
     private static boolean pedalKeyDown;
     /**
@@ -163,7 +209,12 @@ public final class PlayState {
             int keyCode = InputConstants.UNKNOWN.getValue();
             if (slot.key != null && !slot.key.isBlank()) {
                 try {
-                    keyCode = InputConstants.getKey(slot.key).getValue();
+                    InputConstants.Key key = InputConstants.getKey(slot.key);
+                    // 只接受键盘键码：scancode.* / key.mouse.* 的数值不在 event.key() 的键码空间里，
+                    // 直接比较会误劫持键码恰好相同的普通按键
+                    if (key.getType() == McCompat.keyboardType()) {
+                        keyCode = key.getValue();
+                    }
                 } catch (Exception ignored) {
                     // 非法键名按未绑定处理
                 }
@@ -173,18 +224,19 @@ public final class PlayState {
         slots = list.toArray(new KeySlot[0]);
     }
 
-    // 默认键码一律按键名运行时解析：26.3 起键码整体重编号，常量内联会跨版本错位
+    // 功能键键码由 ChordClient.applyInputConfig 在启动时按 chord.json 注入（键名运行时解析：
+    // 26.3 起键码整体重编号，常量内联会跨版本错位）；注入前为 NO_KEY，不匹配任何按键
     /** 功能键（演奏配置页可改）。自动演奏默认 G。 */
-    private static int autoKeyCode = keyCode("key.keyboard.g");
+    private static int autoKeyCode = NO_KEY;
     /** 踏板键默认 K（双击切延音模式）。 */
-    private static int pedalKeyCode = keyCode("key.keyboard.k");
+    private static int pedalKeyCode = NO_KEY;
     /** 高/低八度锁（独立按键，按一次锁定 ±12，默认 I / U）。 */
-    private static int latchHighKeyCode = keyCode("key.keyboard.i");
-    private static int latchLowKeyCode = keyCode("key.keyboard.u");
+    private static int latchHighKeyCode = NO_KEY;
+    private static int latchLowKeyCode = NO_KEY;
 
-    /** 键名 → 键码（运行时解析，见 ChordClient.keyCodeOf 注释）。 */
-    private static int keyCode(String name) {
-        return InputConstants.getKey(name).getValue();
+    /** 功能键是否绑定了实际按键（NO_KEY / UNKNOWN = 未绑定，不能误匹配 GLFW_KEY_UNKNOWN 事件）。 */
+    private static boolean isBound(int keyCode) {
+        return keyCode != NO_KEY && keyCode != InputConstants.UNKNOWN.getValue();
     }
 
     static void setAutoKey(int keyCode) {
@@ -204,8 +256,9 @@ public final class PlayState {
 
     /** 换服/断线：清空上一段连接的握手数据与演奏态（新服务器会重新下发 sync）。 */
     static void resetConnection() {
-        exit();
+        exit(false); // 连接已断/正在切换：只清本地状态，不再发包（发包会抛异常打断清理）
         sync = null;
+        mismatchedServerVersion = -1;
         polyByInstrument.clear();
     }
 
@@ -216,6 +269,22 @@ public final class PlayState {
     }
 
     static void onSync(SyncPayload payload) {
+        if (!payload.isCompatible()) {
+            // 协议版本不匹配：拒绝启用演奏（不按本端格式解读对端数据），给出更新提示
+            boolean firstNotice = mismatchedServerVersion != payload.protocolVersion;
+            mismatchedServerVersion = payload.protocolVersion;
+            if (playing) {
+                exit(false);
+            }
+            sync = null;
+            polyByInstrument.clear();
+            Minecraft mc = Minecraft.getInstance();
+            if (firstNotice && mc != null) {
+                McCompat.showChatMessage(mc, protocolMismatchMessage());
+            }
+            return;
+        }
+        mismatchedServerVersion = -1;
         sync = payload;
         if (playing && current != null) {
             InstrumentDef reloaded = payload.byKey(current.key);
@@ -229,6 +298,17 @@ public final class PlayState {
 
     public static boolean serverSupported() {
         return sync != null;
+    }
+
+    /** 服务端协议版本与本端不一致（已拒绝启用演奏）。 */
+    public static boolean protocolMismatch() {
+        return mismatchedServerVersion >= 0;
+    }
+
+    /** 协议不匹配提示（客户端 v本端 / 服务端 v对端）。 */
+    public static Component protocolMismatchMessage() {
+        return Component.translatable("chord.protocol_mismatch",
+                chord.protocol.ChordChannels.PROTOCOL_VERSION, mismatchedServerVersion);
     }
 
     // ---- 演奏态 ----
@@ -248,7 +328,7 @@ public final class PlayState {
     /** 手持乐器物品右键时尝试进入演奏态（ITEM 模式）。 */
     static boolean tryEnter(Minecraft mc) {
         LocalPlayer player = mc.player;
-        if (playing || player == null || mc.gui.screen() != null) {
+        if (playing || player == null || McCompat.currentScreen(mc) != null) {
             return false;
         }
         String key = instrumentKey(player.getMainHandItem());
@@ -311,6 +391,9 @@ public final class PlayState {
     private static void resetTransientState() {
         flashes.clear();
         sounding.clear();
+        lastPedalSent = null;
+        inputSuspended = false;
+        lastPedalPressAt = 0; // 上一段演奏的踏板按下不能和本段首按拼成「双击」
         pedalKeyDown = false;
         pedalLatched = false;
         midiHeld.clear();
@@ -325,8 +408,29 @@ public final class PlayState {
     }
 
     static void exit() {
-        stopAuto(false); // 先停自动演奏（内部补发 note-off）
-        releaseAllHeld(true); // 退出演奏态：硬止音，干净收场（余音/制音缓冲也掐掉）
+        exit(true);
+    }
+
+    /**
+     * 退出演奏态。
+     *
+     * @param sendPackets false = 断线/切子服等连接已不可用的清理路径：照常清空本地状态，
+     *                    但不再发送任何 note-off / 止音包
+     */
+    static void exit(boolean sendPackets) {
+        boolean wasMuted = outboundMuted;
+        outboundMuted = wasMuted || !sendPackets;
+        try {
+            loadToken++; // 丢弃尚未完成的 MIDI 异步载入
+            stopAuto(false); // 先停自动演奏（内部补发 note-off）
+            releaseAllHeld(true); // 退出演奏态：硬止音，干净收场（余音/制音缓冲也掐掉）
+        } finally {
+            outboundMuted = wasMuted;
+        }
+        sounding.clear();
+        midiHeld.clear();
+        lastPedalSent = null;
+        inputSuspended = false;
         playing = false;
         mode = Mode.NONE;
         current = null;
@@ -340,6 +444,8 @@ public final class PlayState {
 
     /** 每 tick 校验退出条件；界面打开时静音按住的音（不退出演奏态）。 */
     static void tick(Minecraft mc) {
+        // 实时 MIDI 只在演奏态或 MIDI 中心打开时才扫描设备（空闲态不跑轮询线程）
+        MidiInput.setActive(playing || McCompat.currentScreen(mc) instanceof ChordMidiScreen);
         if (!playing) {
             return;
         }
@@ -367,10 +473,7 @@ public final class PlayState {
                 return;
             }
         }
-        if (mc.gui.screen() != null) {
-            // 聊天/背包等界面打开：松开所有按住的音，键盘事件由界面接管（天然不触发音符）
-            // 普通 note-off（钢琴余音自然延续）；自动演奏不受影响——它走独立调度
-            releaseAllHeld(false);
+        if (updateInputSuspended(McCompat.currentScreen(mc) != null || !mc.isWindowActive())) {
             return;
         }
         // 修饰键变调：仅按音后 RETUNE_GRACE_MS 内的修饰键变化会修正按住中的音
@@ -385,14 +488,48 @@ public final class PlayState {
         }
     }
 
+    /**
+     * 输入暂停（打开聊天/背包等界面，或 Alt+Tab 游戏窗口失焦）：进入暂停的边沿先抬起
+     * 物理踏板键（失焦后收不到 K 的松开事件，不清会卡死延音）并同步服务端，再普通
+     * note-off 松开所有按住的音（钢琴余音自然延续）；自动演奏不受影响——它走独立调度。
+     * 只在状态切换边沿处理一次，不每 tick 重复遍历。
+     *
+     * @return 当前是否处于暂停（暂停期间跳过本 tick 的其余演奏逻辑）
+     */
+    static boolean updateInputSuspended(boolean suspended) {
+        if (suspended == inputSuspended) {
+            return suspended;
+        }
+        inputSuspended = suspended;
+        if (suspended && playing) {
+            if (pedalKeyDown) {
+                pedalKeyDown = false;
+                syncPedal();
+            }
+            releaseAllHeld(false);
+        } else if (!suspended) {
+            lastShift = Integer.MIN_VALUE; // 恢复后重新取修饰键快照，避免暂停期间的鼠标变化误触变调
+        }
+        return suspended;
+    }
+
     /** 滚轮力度调节（演奏态内消费，避免滚轮切快捷栏导致退出）：上调强、下调弱，40~127。 */
     public static boolean handleScroll(double yoffset) {
         if (!playing || current == null) {
             return false;
         }
         Minecraft mc = Minecraft.getInstance();
-        if (mc.gui.screen() != null) {
+        if (mc != null && McCompat.currentScreen(mc) != null) {
             return false;
+        }
+        return applyScroll(yoffset);
+    }
+
+    /** 力度步进（已确认在演奏态、无界面）。 */
+    static boolean applyScroll(double yoffset) {
+        if (yoffset == 0.0) {
+            // 触控板纯横向滚动：不调力度；但仍消费掉——放行会被原版当作切快捷栏而退出演奏态
+            return true;
         }
         int delta = yoffset > 0 ? 6 : -6;
         velocityLevel = Math.max(40, Math.min(127, velocityLevel + delta));
@@ -424,7 +561,7 @@ public final class PlayState {
     public static String pedalKeyName() {
         String name = ChordClient.config != null && ChordClient.config.pedalKey != null
                 ? ChordClient.config.pedalKey : "key.keyboard.k";
-        return name.startsWith("key.keyboard.") ? name.substring("key.keyboard.".length()).toUpperCase() : name;
+        return ChordConfig.shortKeyName(name);
     }
 
     // ---- 键盘事件（KeyboardHandlerMixin 分发源头拦截） ----
@@ -439,50 +576,29 @@ public final class PlayState {
             return false;
         }
         Minecraft mc = Minecraft.getInstance();
-        if (mc.player == null || mc.gui.screen() != null) {
+        if (mc.player == null || McCompat.currentScreen(mc) != null) {
             return false;
         }
         int pressedKey = event.key();
         // 自动演奏键：按一次开始/结束（松开也消费，避免漏给其他绑定）
-        if (pressedKey == autoKeyCode) {
+        if (isBound(autoKeyCode) && pressedKey == autoKeyCode) {
             if (action == InputConstants.PRESS) {
                 toggleAutoPlay(mc);
             }
             return true;
         }
         // 高/低八度锁：独立按键（默认 I / U，演奏配置页可改），按一次锁定/再按解锁；
-        // 锁定后按住鼠标修饰键 = 叠加成高高/低低音
-        if (action == InputConstants.PRESS && (pressedKey == latchHighKeyCode || pressedKey == latchLowKeyCode)) {
-            boolean high = pressedKey == latchHighKeyCode;
-            int target = high ? 12 : -12;
-            octaveLatch = octaveLatch == target ? 0 : target;
-            flash(octaveLatch == 0 ? "八度解锁"
-                    : (high ? "♯ 高八度锁（再按住右键修饰 = 高高音）" : "♭ 低八度锁（再按住左键修饰 = 低低音）"), false);
+        // 锁定后按住鼠标修饰键 = 叠加成高高/低低音。松开/长按重复同样消费，不漏给其他绑定
+        boolean latchHigh = isBound(latchHighKeyCode) && pressedKey == latchHighKeyCode;
+        boolean latchLow = isBound(latchLowKeyCode) && pressedKey == latchLowKeyCode;
+        if (latchHigh || latchLow) {
+            if (action == InputConstants.PRESS) {
+                toggleOctaveLatch(latchHigh);
+            }
             return true;
         }
-        // 踏板/闷音键：sustain 乐器（钢琴）K = 延音踏板；双击 K 切换踏板模式——
-        // 止音模式（默认）：松键制音，按住 K = 延音；
-        // 延音模式：松键默认延音，按住 K = 临时止音（踏板语义整体反转，适合长连奏）。
-        // decay 乐器（吉他/鼓）K = 瞬时闷音（原行为）
-        if (pressedKey == pedalKeyCode) {
-            if (current != null && current.sustainPedal) {
-                    if (action == InputConstants.PRESS) {
-                        long now = System.currentTimeMillis();
-                        boolean doubleTap = now - lastPedalPressAt < DOUBLE_TAP_MS;
-                        lastPedalPressAt = now;
-                        pedalKeyDown = true;
-                        if (doubleTap) {
-                            pedalLatched = !pedalLatched;
-                            flash(pedalLatched ? "延音模式：松键延音，按住 K 临时止音" : "止音模式：松键制音，按住 K 延音", false);
-                        }
-                        syncPedal();
-                    } else if (action == InputConstants.RELEASE && pedalKeyDown) {
-                        pedalKeyDown = false;
-                        syncPedal();
-                    }
-            } else if (action == InputConstants.PRESS) {
-                damper();
-            }
+        if (isBound(pedalKeyCode) && pressedKey == pedalKeyCode) {
+            handlePedalKey(action);
             return true;
         }
         for (KeySlot slot : slots) {
@@ -500,8 +616,45 @@ public final class PlayState {
         return false;
     }
 
+    /** 八度锁切换（同向再按 = 解锁）。 */
+    static void toggleOctaveLatch(boolean high) {
+        int target = high ? 12 : -12;
+        octaveLatch = octaveLatch == target ? 0 : target;
+        flash(octaveLatch == 0 ? "八度解锁"
+                : (high ? "♯ 高八度锁（再按住右键修饰 = 高高音）" : "♭ 低八度锁（再按住左键修饰 = 低低音）"), false);
+    }
+
+    /**
+     * 踏板/闷音键：sustain 乐器（钢琴）K = 延音踏板；双击 K 切换踏板模式——
+     * 止音模式（默认）：松键制音，按住 K = 延音；
+     * 延音模式：松键默认延音，按住 K = 临时止音（踏板语义整体反转，适合长连奏）。
+     * decay 乐器（吉他/鼓）K = 瞬时闷音（原行为）。
+     */
+    static void handlePedalKey(int action) {
+        if (current != null && current.sustainPedal) {
+            if (action == InputConstants.PRESS) {
+                long now = System.currentTimeMillis();
+                boolean doubleTap = now - lastPedalPressAt < DOUBLE_TAP_MS;
+                lastPedalPressAt = now;
+                pedalKeyDown = true;
+                if (doubleTap) {
+                    pedalLatched = !pedalLatched;
+                    flash(pedalLatched ? "延音模式：松键延音，按住 " + pedalKeyName() + " 临时止音"
+                            : "止音模式：松键制音，按住 " + pedalKeyName() + " 延音", false);
+                }
+                syncPedal();
+            } else if (action == InputConstants.RELEASE && pedalKeyDown) {
+                pedalKeyDown = false;
+                syncPedal();
+            }
+        } else if (action == InputConstants.PRESS) {
+            damper();
+        }
+    }
+
     /** 按下演奏键：基础半音 + 当前修饰键（含八度锁）→ note-on（超音域本地静音）。手动按键会打断自动演奏。 */
     private static void noteOn(Minecraft mc, KeySlot slot) {
+        loadToken++; // 手动接管：作废尚在后台载入的 MIDI（载完也不再插播）
         if (autoPlaying) {
             stopAuto(true); // 手动接管：先停自动演奏
         }
@@ -514,9 +667,9 @@ public final class PlayState {
             flash("超出音域", true);
             return;
         }
-        ChordPayloads.sendNote(current.id, semitone, velocityLevel, 0);
+        sendNote(current.id, semitone, velocityLevel, 0);
         if (current.releaseDecay) {
-            sounding.add(semitone); // decay 乐器：该音可能留下余音，记入止音集合
+            markSounding(semitone); // decay 乐器：该音可能留下余音，记入止音集合
         }
         slot.held = true;
         slot.semitone = semitone;
@@ -532,7 +685,7 @@ public final class PlayState {
         }
         slot.held = false;
         if (current != null && slot.semitone != MUTED_SEMITONE) {
-            ChordPayloads.sendNote(current.id, slot.semitone, offFlags());
+            sendNote(current.id, slot.semitone, offFlags());
             // sustain 钢琴未踩踏板的松键 → 150ms 后被服务端制音，可移出止音集合；
             // 踩踏板/decay 乐器：余音仍在，保留待硬止音
             if (current.sustainPedal && !effectiveSustainOn()) {
@@ -582,15 +735,21 @@ public final class PlayState {
      */
     private static void syncPedal() {
         boolean down = effectiveSustainOn();
-        ChordPayloads.sendPedal(down);
+        if (lastPedalSent != null && lastPedalSent == down) {
+            return; // 有效状态未变（如双击切模式的同时按下）：不重复发包
+        }
+        lastPedalSent = down;
+        sendPedal(down);
         if (!down) {
             sounding.clear();
             for (KeySlot slot : slots) {
                 if (slot.held && slot.semitone != MUTED_SEMITONE) {
-                    sounding.add(slot.semitone);
+                    markSounding(slot.semitone);
                 }
             }
-            sounding.addAll(midiHeld.values());
+            for (int semitone : midiHeld.values()) {
+                markSounding(semitone);
+            }
         }
     }
 
@@ -611,15 +770,15 @@ public final class PlayState {
             int oldSemitone = slot.semitone;
             int newSemitone = slot.base + shift;
             if (oldSemitone != MUTED_SEMITONE) {
-                ChordPayloads.sendNote(current.id, oldSemitone, offFlags());
+                sendNote(current.id, oldSemitone, offFlags());
                 if (current.sustainPedal && !effectiveSustainOn()) {
                     sounding.remove(oldSemitone); // 松键制音语义同 noteOff
                 }
             }
             if (current.inRange(newSemitone)) {
-                ChordPayloads.sendNote(current.id, newSemitone, velocityLevel, 0);
+                sendNote(current.id, newSemitone, velocityLevel, 0);
                 if (current.releaseDecay) {
-                    sounding.add(newSemitone); // 旧音自然延续（decay）+ 新音起，像重击
+                    markSounding(newSemitone); // 旧音自然延续（decay）+ 新音起，像重击
                 }
                 slot.semitone = newSemitone;
                 slot.label = labelFor(slot, shift);
@@ -637,17 +796,20 @@ public final class PlayState {
      *              false = 普通 note-off（打开界面等临时场合：钢琴余音自然延续）
      */
     static void releaseAllHeld(boolean force) {
-        boolean decay = current != null && current.releaseDecay;
+        boolean hardStop = force && current != null && current.releaseDecay;
         for (KeySlot slot : slots) {
-            if (slot.held) {
-                if (force && decay && slot.semitone != MUTED_SEMITONE) {
-                    slot.held = false;
-                    ChordPayloads.sendNote(current.id, slot.semitone,
-                            NotePayload.FLAG_NOTE_OFF | NotePayload.FLAG_FORCE_STOP);
-                    slot.label = null;
-                } else {
-                    noteOff(slot);
+            if (!slot.held) {
+                continue;
+            }
+            if (hardStop) {
+                // 硬止音统一并入 sounding 去重后一次发出（按住中的音本就在集合里，逐键再发会重复）
+                slot.held = false;
+                slot.label = null;
+                if (slot.semitone != MUTED_SEMITONE) {
+                    markSounding(slot.semitone);
                 }
+            } else {
+                noteOff(slot);
             }
         }
         releaseMidiHeld(force);
@@ -668,10 +830,9 @@ public final class PlayState {
         for (Map.Entry<Integer, Integer> entry : new ArrayList<>(midiHeld.entrySet())) {
             int semitone = entry.getValue();
             if (force && current.releaseDecay) {
-                ChordPayloads.sendNote(current.id, semitone,
-                        NotePayload.FLAG_NOTE_OFF | NotePayload.FLAG_FORCE_STOP);
+                markSounding(semitone); // 由 forceStopSounding 去重统一发硬止音
             } else {
-                ChordPayloads.sendNote(current.id, semitone, offFlags());
+                sendNote(current.id, semitone, offFlags());
                 if (current.sustainPedal && !effectiveSustainOn()) {
                     sounding.remove(semitone);
                 }
@@ -680,22 +841,40 @@ public final class PlayState {
         midiHeld.clear();
     }
 
-    /** 硬止音：对 sounding 集合（按住中 + 余音）逐一半音发 FORCE note-off，然后清空。 */
+    /** 记入止音集合（刷新发声时刻）。 */
+    private static void markSounding(int semitone) {
+        sounding.put(semitone, System.currentTimeMillis());
+    }
+
+    /** 丢弃早已自然衰减完的余音记录（超过 {@link #SOUNDING_TTL_MS}）。 */
+    private static void pruneSounding() {
+        if (sounding.isEmpty()) {
+            return;
+        }
+        long cutoff = System.currentTimeMillis() - SOUNDING_TTL_MS;
+        sounding.values().removeIf(at -> at < cutoff);
+    }
+
+    /** 硬止音：对 sounding 集合（按住中 + 未过期余音）逐一半音发一次 FORCE note-off，然后清空。 */
     private static void forceStopSounding() {
         if (current == null) {
             sounding.clear();
             return;
         }
-        for (int semitone : sounding) {
-            ChordPayloads.sendNote(current.id, semitone,
-                    NotePayload.FLAG_NOTE_OFF | NotePayload.FLAG_FORCE_STOP);
+        pruneSounding();
+        for (int semitone : sounding.keySet()) {
+            sendNote(current.id, semitone, NotePayload.FLAG_NOTE_OFF | NotePayload.FLAG_FORCE_STOP);
         }
         sounding.clear();
     }
 
     /** 闷音：掐掉当前所有声音（含按住中的音与余音）。仅 decay 乐器（吉他/鼓）有意义。 */
     static void damper() {
-        if (!playing || current == null || !current.releaseDecay || current.sustainPedal || sounding.isEmpty()) {
+        if (!playing || current == null || !current.releaseDecay || current.sustainPedal) {
+            return;
+        }
+        pruneSounding();
+        if (sounding.isEmpty()) {
             return;
         }
         // 按住中的键也一并静掉：置为未按住，后续松键事件空转
@@ -793,9 +972,18 @@ public final class PlayState {
      */
     static void onMidiNoteOn(int pitch, int velocity) {
         Minecraft mc = Minecraft.getInstance();
-        if (!playing || current == null || mc == null || mc.player == null || mc.gui.screen() != null) {
+        if (mc == null || mc.player == null || McCompat.currentScreen(mc) != null) {
             return;
         }
+        midiNoteOn(pitch, velocity);
+    }
+
+    /** MIDI 按下的发声部分（调用方已确认当前可接受输入）。 */
+    static void midiNoteOn(int pitch, int velocity) {
+        if (!playing || current == null) {
+            return;
+        }
+        loadToken++; // 手动接管：作废尚在后台载入的 MIDI
         if (autoPlaying) {
             stopAuto(true); // 手动接管：先停自动演奏
         }
@@ -804,9 +992,9 @@ public final class PlayState {
             return; // 八度折叠也够不着：丢弃
         }
         velocity = Math.max(1, Math.min(127, velocity));
-        ChordPayloads.sendNote(current.id, semitone, velocity, 0);
+        sendNote(current.id, semitone, velocity, 0);
         if (current.releaseDecay) {
-            sounding.add(semitone);
+            markSounding(semitone);
         }
         midiHeld.put(pitch, semitone); // 同音高重触发：服务端先停旧音再启新音
         flash(semitoneName(semitone), false);
@@ -818,13 +1006,30 @@ public final class PlayState {
         if (semitone == null || !playing || current == null) {
             return;
         }
-        ChordPayloads.sendNote(current.id, semitone, offFlags());
+        sendNote(current.id, semitone, offFlags());
         if (current.sustainPedal && !effectiveSustainOn()) {
             sounding.remove(semitone);
         }
     }
 
     /** MIDI 延音踏板（CC64 ≥ 64 踩下）：与 K 键踏板取或，状态变化即同步服务端。 */
+    /**
+     * MIDI 设备断开（拔线 / MIDI 中心切换或关闭设备）：设备再也不会发 NOTE_OFF / CC64=0，
+     * 由这里松开它按住的音并抬起它的延音踏板——否则 midiPedalDown 卡死，连 K 键都关不掉延音。
+     */
+    static void onMidiDisconnected() {
+        if (!playing || current == null) {
+            midiHeld.clear();
+            midiPedalDown = false;
+            return;
+        }
+        if (midiPedalDown) {
+            midiPedalDown = false;
+            syncPedal();
+        }
+        releaseMidiHeld(false);
+    }
+
     static void onMidiSustain(boolean down) {
         if (!playing || current == null || !current.sustainPedal || midiPedalDown == down) {
             return;
@@ -874,7 +1079,10 @@ public final class PlayState {
                 : chord.protocol.score.MidiConverter.DEFAULT_MAX_POLYPHONY;
     }
 
-    static void playMidiFile(Minecraft mc, java.nio.file.Path file) {
+    /** MIDI 文件异步载入结果（error 非空 = 失败，result 为空）。 */
+    private record MidiLoad(String title, MidiConverter.Result result, String error) {}
+
+    static void playMidiFile(Minecraft mc, Path file) {
         if (!playing || current == null) {
             flash("先进入演奏态（手持乐器右键 / 右键钢琴）再播放 MIDI", true);
             return;
@@ -882,29 +1090,57 @@ public final class PlayState {
         if (autoPlaying) {
             stopAuto(true); // 换曲
         }
-        byte[] bytes;
-        try {
-            bytes = java.nio.file.Files.readAllBytes(file);
-        } catch (Exception e) {
-            flash("读取 MIDI 失败: " + e.getMessage(), true);
-            return;
-        }
+        // 读盘 + 转谱移出客户端线程（长曲/大文件解析可达数百毫秒，不能卡渲染帧）；
+        // 结果回到客户端线程后再校验：期间换曲/退出演奏态/换乐器则丢弃
+        int token = ++loadToken;
+        InstrumentDef def = current;
+        int maxPolyphony = effectiveMaxPolyphony(def);
+        String title = titleOf(file);
+        Thread loader = new Thread(() -> {
+            MidiLoad load = loadMidi(file, title, def, maxPolyphony);
+            mc.execute(() -> onMidiLoaded(mc, token, def, load));
+        }, "Chord-MidiLoader");
+        loader.setDaemon(true);
+        loader.start();
+    }
+
+    private static String titleOf(Path file) {
         String title = file.getFileName().toString();
         int dot = title.toLowerCase(java.util.Locale.ROOT).lastIndexOf('.');
-        if (dot > 0) {
-            title = title.substring(0, dot);
-        }
-        chord.protocol.score.MidiConverter.Result result;
+        return dot > 0 ? title.substring(0, dot) : title;
+    }
+
+    /** 后台线程：读文件 + 转谱（纯计算，不碰任何客户端状态）。 */
+    private static MidiLoad loadMidi(Path file, String title, InstrumentDef def, int maxPolyphony) {
+        byte[] bytes;
         try {
-            result = chord.protocol.score.MidiConverter.convert(bytes, title, null, null,
-                    current.minSemitone, current.maxSemitone, effectiveMaxPolyphony(current),
-                    current.sustainPedal);
+            bytes = Files.readAllBytes(file);
         } catch (Exception e) {
-            flash("解析 MIDI 失败: " + e.getMessage(), true);
+            return new MidiLoad(title, null, "读取 MIDI 失败: " + e.getMessage());
+        }
+        try {
+            return new MidiLoad(title, MidiConverter.convert(bytes, title, null, null,
+                    def.minSemitone, def.maxSemitone, maxPolyphony, def.sustainPedal), null);
+        } catch (Exception e) {
+            return new MidiLoad(title, null, "解析 MIDI 失败: " + e.getMessage());
+        }
+    }
+
+    /** 客户端线程：载入完成，仍是同一次请求且演奏态/乐器未变才开播。 */
+    private static void onMidiLoaded(Minecraft mc, int token, InstrumentDef def, MidiLoad load) {
+        if (token != loadToken || !playing || current == null || current.id != def.id) {
             return;
         }
+        if (load.error() != null) {
+            flash(load.error(), true);
+            return;
+        }
+        if (autoPlaying) {
+            stopAuto(true);
+        }
+        MidiConverter.Result result = load.result();
         score = result.score();
-        StringBuilder info = new StringBuilder("MIDI《").append(title).append("》 ")
+        StringBuilder info = new StringBuilder("MIDI《").append(load.title()).append("》 ")
                 .append(score.notes.size()).append(" 音");
         if (result.chosenTranspose() != 0) {
             info.append(" · 移调 ").append(result.chosenTranspose() > 0 ? "+" : "").append(result.chosenTranspose());
@@ -943,54 +1179,66 @@ public final class PlayState {
             flash("停止自动演奏", false);
             return;
         }
-        mc.setScreenAndShow(new ChordMidiScreen());
+        loadToken++; // 重新打开 MIDI 中心 = 重新选曲：作废尚在后台载入的上一首
+        // 非重入打开：按键回调内不嵌套同步渲染（setScreenAndShow 会强行 renderFrame）
+        McCompat.setScreen(mc, new ChordMidiScreen());
     }
 
-    /**
-     * 启动播放：后台单线程按谱面时刻调度，动作经 mc.execute 回到客户端线程发包。
-     * 音符以 FLAG_AUTO 标记；会话通告（chord:auto START/STOP）告知服务端做「非现场弹奏」提示。
-     */
-    private static void startAuto(Minecraft mc) {
-        autoPlaying = true;
-        autoRunId++;
-        int runId = autoRunId;
-        autoStartNanos = System.nanoTime();
-        autoNoteIndex = 0;
-        autoSkipped = 0;
-        autoActive.clear();
-        ChordPayloads.sendAuto(chord.protocol.AutoPayload.ACTION_START, score.title);
-        if (autoExec == null) {
-            autoExec = Executors.newSingleThreadScheduledExecutor(r -> {
+    /** 自动演奏回调：AutoScheduler 只对当前运行代次、在客户端线程上调用。 */
+    private static final AutoScheduler.Sink AUTO_SINK = new AutoScheduler.Sink() {
+        @Override
+        public void noteOn(int index, int semitone, int velocity) {
+            autoNoteOn(index, semitone, velocity);
+        }
+
+        @Override
+        public void noteOff(int semitone) {
+            autoNoteOff(semitone);
+        }
+
+        @Override
+        public void finished() {
+            autoFinished();
+        }
+    };
+
+    private static AutoScheduler autoScheduler(Minecraft mc) {
+        if (autoScheduler == null) {
+            ScheduledThreadPoolExecutor exec = new ScheduledThreadPoolExecutor(1, r -> {
                 Thread thread = new Thread(r, "Chord-Autoplay");
                 thread.setDaemon(true);
                 return thread;
             });
+            // 不演奏时线程自动回收（不留常驻空转线程）
+            exec.setKeepAliveTime(30, TimeUnit.SECONDS);
+            exec.allowCoreThreadTimeOut(true);
+            autoScheduler = new AutoScheduler(exec, mc::execute);
         }
-        autoFutures.clear();
-        for (int i = 0; i < score.notes.size(); i++) {
-            final int index = i;
-            Score.Note note = score.notes.get(i);
-            int semitone = note.pitch() + score.transpose;
-            final int velocity = note.velocity();
-            autoFutures.add(autoExec.schedule(
-                    () -> mc.execute(() -> autoNoteOn(runId, index, semitone, velocity)),
-                    note.startMs(), TimeUnit.MILLISECONDS));
-            autoFutures.add(autoExec.schedule(
-                    () -> mc.execute(() -> autoNoteOff(runId, semitone)),
-                    note.startMs() + (long) note.durationMs(), TimeUnit.MILLISECONDS));
-        }
-        autoFutures.add(autoExec.schedule(
-                () -> mc.execute(() -> autoFinished(runId)),
-                score.durationMs() + 60, TimeUnit.MILLISECONDS));
+        return autoScheduler;
+    }
+
+    /**
+     * 启动播放：后台单游标按谱面时刻调度（任意时刻至多一个待执行任务），
+     * 到期事件成批经 mc.execute 回到客户端线程发包。
+     * 音符以 FLAG_AUTO 标记；会话通告（chord:auto START/STOP）告知服务端做「非现场弹奏」提示。
+     */
+    private static void startAuto(Minecraft mc) {
+        autoPlaying = true;
+        autoStartNanos = System.nanoTime();
+        autoNoteIndex = 0;
+        autoSkipped = 0;
+        autoActive.clear();
+        sendAuto(chord.protocol.AutoPayload.ACTION_START, score.title);
+        autoScheduler(mc).start(score, AUTO_SINK);
         flash("自动演奏《" + score.title + "》", false);
     }
 
-    private static void autoNoteOn(int runId, int index, int semitone, int velocity) {
-        if (runId != autoRunId || !autoPlaying || !playing) {
+    private static void autoNoteOn(int index, int semitone, int velocity) {
+        if (!autoPlaying || !playing) {
             return;
         }
-        LocalPlayer player = Minecraft.getInstance().player;
-        if (player == null || current == null) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || mc.player == null || current == null) {
             stopAuto(false);
             return;
         }
@@ -998,25 +1246,25 @@ public final class PlayState {
             autoSkipped++;
             return;
         }
-        ChordPayloads.sendNote(current.id, semitone, velocity, NotePayload.FLAG_AUTO);
+        sendNote(current.id, semitone, velocity, NotePayload.FLAG_AUTO);
         autoActive.add(semitone);
         if (current.releaseDecay) {
-            sounding.add(semitone); // 自动演奏的钢琴音同样留余音，止音键可掐
+            markSounding(semitone); // 自动演奏的钢琴音同样留余音，止音键可掐
         }
         autoNoteIndex = index + 1;
     }
 
-    private static void autoNoteOff(int runId, int semitone) {
-        if (runId != autoRunId || !autoPlaying || current == null) {
+    private static void autoNoteOff(int semitone) {
+        if (!autoPlaying || current == null) {
             return;
         }
         if (autoActive.remove(semitone)) {
-            ChordPayloads.sendNote(current.id, semitone, NotePayload.FLAG_NOTE_OFF | NotePayload.FLAG_AUTO);
+            sendNote(current.id, semitone, NotePayload.FLAG_NOTE_OFF | NotePayload.FLAG_AUTO);
         }
     }
 
-    private static void autoFinished(int runId) {
-        if (runId == autoRunId && autoPlaying) {
+    private static void autoFinished() {
+        if (autoPlaying) {
             stopAuto(true);
             flash("自动演奏完毕", false);
         }
@@ -1028,20 +1276,41 @@ public final class PlayState {
             return;
         }
         autoPlaying = false;
-        autoRunId++;
-        for (ScheduledFuture<?> future : autoFutures) {
-            future.cancel(false);
+        if (autoScheduler != null) {
+            autoScheduler.stop();
         }
-        autoFutures.clear();
         if (current != null) {
             for (int semitone : autoActive) {
-                ChordPayloads.sendNote(current.id, semitone,
-                        NotePayload.FLAG_NOTE_OFF | NotePayload.FLAG_AUTO);
+                sendNote(current.id, semitone, NotePayload.FLAG_NOTE_OFF | NotePayload.FLAG_AUTO);
             }
         }
         autoActive.clear();
         if (announce) {
-            ChordPayloads.sendAuto(chord.protocol.AutoPayload.ACTION_STOP, "");
+            sendAuto(chord.protocol.AutoPayload.ACTION_STOP, "");
+        }
+    }
+
+    // ---- 发包出口（经 outbound；清理路径静音）----
+
+    private static void sendNote(int instrumentId, int semitone, int flags) {
+        sendNote(instrumentId, semitone, NotePayload.DEFAULT_VELOCITY, flags);
+    }
+
+    private static void sendNote(int instrumentId, int semitone, int velocity, int flags) {
+        if (!outboundMuted) {
+            outbound.note(instrumentId, semitone, velocity, flags);
+        }
+    }
+
+    private static void sendPedal(boolean down) {
+        if (!outboundMuted) {
+            outbound.pedal(down);
+        }
+    }
+
+    private static void sendAuto(int action, String title) {
+        if (!outboundMuted) {
+            outbound.auto(action, title);
         }
     }
 
@@ -1053,13 +1322,16 @@ public final class PlayState {
     public static String autoKeyName() {
         String name = ChordClient.config != null && ChordClient.config.autoKey != null
                 ? ChordClient.config.autoKey : "key.keyboard.g";
-        return name.startsWith("key.keyboard.") ? name.substring("key.keyboard.".length()).toUpperCase() : name;
+        return ChordConfig.shortKeyName(name);
     }
 
     /** HUD：未在自动演奏时的入口提示行（0.7.15 谱书移除后自动演奏键的唯一空闲语义）。 */
     public static String midiCenterHintLabel() {
         if (!playing || autoPlaying) {
             return "";
+        }
+        if (!isBound(autoKeyCode)) {
+            return "自动演奏键未绑定（演奏配置页可设置）";
         }
         return "按 " + autoKeyName() + " 打开 MIDI 中心（实时输入 · 文件自动演奏）";
     }
@@ -1111,15 +1383,6 @@ public final class PlayState {
      * Bukkit PDC 路径 PublicBukkitValues -&gt; "chord:instrument"（字符串）。
      */
     static String instrumentKey(ItemStack stack) {
-        return bukkitValue(stack, "chord:instrument");
-    }
-
-    static boolean isInstrument(ItemStack stack) {
-        return instrumentKey(stack) != null;
-    }
-
-    /** 读物品 Bukkit PDC 字符串（custom_data 组件 PublicBukkitValues 下），乐器标记读取。 */
-    private static String bukkitValue(ItemStack stack, String key) {
         if (stack == null || stack.isEmpty()) {
             return null;
         }
@@ -1127,6 +1390,27 @@ public final class PlayState {
         if (data == null) {
             return null;
         }
+        // CustomData 不可变：同一引用 = 同一内容。HUD 每帧、tick 每刻都会查主手物品，
+        // 按引用身份缓存上次解析结果，避免每次 copyTag() 深拷贝整棵 NBT
+        if (data == cachedCustomData) {
+            return cachedInstrumentKey;
+        }
+        String key = bukkitValue(data, "chord:instrument");
+        cachedCustomData = data;
+        cachedInstrumentKey = key;
+        return key;
+    }
+
+    /** 最近一次解析的 custom_data 组件（引用身份）及其乐器标记（仅客户端线程访问）。 */
+    private static CustomData cachedCustomData;
+    private static String cachedInstrumentKey;
+
+    static boolean isInstrument(ItemStack stack) {
+        return instrumentKey(stack) != null;
+    }
+
+    /** 读 custom_data 组件内 Bukkit PDC 字符串（PublicBukkitValues 下），乐器标记读取。 */
+    private static String bukkitValue(CustomData data, String key) {
         CompoundTag root = data.copyTag();
         CompoundTag bukkit = root.getCompound("PublicBukkitValues").orElse(null);
         if (bukkit == null) {
