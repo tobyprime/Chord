@@ -64,12 +64,17 @@ loom {
 sourceSets.main.java.setSrcDirs([generatedMainJavaDir])
 sourceSets.main.resources.setSrcDirs([generatedMainResourcesDir])
 
+// 单测：共享 fabric/src/test/java，每个 MC 版本各跑一遍（纯逻辑，不启动游戏）
+sourceSets.test.java.setSrcDirs([new File(moduleRoot, 'src/test/java')])
+
 // ---- allinone（全版本合一 jar）支持：同一份源码再编译一份到版本化包名 chord.v26.client ----
-// 26.2/26.3 共享字节码成立的前提是零跨版本内联常量（键码一律按键名运行时解析）
+// 26.1.2/26.2/26.3 共享字节码成立的前提是零跨版本内联常量（键码一律按键名运行时解析）
+// 且版本差异 API 一律运行时探测（McCompat：mc.screen ↔ mc.gui.screen()）。
+// 该副本只供 fabric-allinone 汇集（exportMvClasses 直接取 classes 目录），不进单版本 jar。
 def mvPackage = 'chord.v26.client'
 def mvSrcDir = file("${buildDir}/generated/mvSrc")
 
-tasks.register('syncMvSources', Copy) {
+tasks.register('syncMvSources', Sync) {
     dependsOn(syncVersionedMainSources)
     from(generatedMainJavaDir) {
         include '**/*.java'
@@ -92,12 +97,13 @@ tasks.named('compileJava') {
     dependsOn(syncVersionedMainSources, syncMvSources)
 }
 
-// 版本化副本导出（fabric-allinone 汇集用）
-tasks.register('exportMvClasses', Copy) {
+// 版本化副本导出（fabric-allinone 汇集用）：各项目导出到自己的 build 目录（Sync = 无残留），
+// 多个 26.x 项目互不覆盖；allinone 只消费 :fabric-26.2 的导出
+tasks.register('exportMvClasses', Sync) {
     dependsOn(tasks.named('compileJava'))
     from({ sourceSets.main.java.classesDirectory.get().asFile })
     include 'chord/v26/**'
-    into(rootProject.file('build/allinone-classes/v26'))
+    into(layout.buildDirectory.dir('allinone-classes'))
 }
 tasks.named('processResources') {
     dependsOn(syncVersionedMainSources)
@@ -109,6 +115,14 @@ dependencies {
     implementation "net.fabricmc.fabric-api:fabric-api:${fabricApiVersion}"
     // protocol 模块类直接打进 mod jar（单 jar 分发；纯 Java 无 MC 引用，免重映射安全）
     implementation project(':protocol')
+
+    testImplementation platform('org.junit:junit-bom:5.13.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+test {
+    useJUnitPlatform()
 }
 
 processResources {
@@ -139,6 +153,8 @@ java {
 jar {
     // 执行期再取 protocol 产物（跨项目 sourceSets 不能在配置期访问）
     from({ project(':protocol').extensions.getByType(org.gradle.api.tasks.SourceSetContainer).getByName('main').output })
+    // allinone 专用的版本化副本不进单版本 jar（否则同一份字节码重复打包两遍）
+    exclude 'chord/v26/**'
     archiveFileName = finalJarName
 }
 

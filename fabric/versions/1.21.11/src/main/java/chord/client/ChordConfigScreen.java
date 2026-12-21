@@ -144,27 +144,26 @@ public final class ChordConfigScreen extends Screen {
         }
 
         // 功能键区（底部）
-        autoKeyButton = addRenderableWidget(Button.builder(fnKeyLabel("自动", autoKey),
+        autoKeyButton = addRenderableWidget(Button.builder(fnKeyLabel(24, "自动", autoKey),
                 b -> startCapture(24)).pos(this.width / 2 - 124, functionY).size(120, 18).build());
-        pedalKeyButton = addRenderableWidget(Button.builder(fnKeyLabel("踏板", pedalKey),
+        pedalKeyButton = addRenderableWidget(Button.builder(fnKeyLabel(25, "踏板", pedalKey),
                 b -> startCapture(25)).pos(this.width / 2 + 4, functionY).size(120, 18).build());
-        latchHighButton = addRenderableWidget(Button.builder(fnKeyLabel("高八度锁", latchHighKey),
+        latchHighButton = addRenderableWidget(Button.builder(fnKeyLabel(26, "高八度锁", latchHighKey),
                 b -> startCapture(26)).pos(this.width / 2 - 124, functionY + 20).size(120, 18).build());
-        latchLowButton = addRenderableWidget(Button.builder(fnKeyLabel("低八度锁", latchLowKey),
+        latchLowButton = addRenderableWidget(Button.builder(fnKeyLabel(27, "低八度锁", latchLowKey),
                 b -> startCapture(27)).pos(this.width / 2 + 4, functionY + 20).size(120, 18).build());
 
         addRenderableWidget(Button.builder(Component.literal("恢复默认"), button -> {
+            // 键位/半音/显示名一并回到默认（显示名输入框随 rebuild 重建）
+            ChordConfig.resetSlotsToDefaults(slots, labels);
             ChordConfig def = ChordConfig.defaults();
-            for (int i = 0; i < ChordConfig.MAX_SLOTS; i++) {
-                slots.get(i).key = i < def.slots.size() ? def.slots.get(i).key : null;
-                slots.get(i).semitone = i < def.slots.size() ? def.slots.get(i).semitone : 0;
-            }
             autoKey = def.autoKey;
             pedalKey = def.pedalKey;
             latchHighKey = def.latchHighKey;
             latchLowKey = def.latchLowKey;
             dirty = true;
-            refreshKeyButtons();
+            capturing = -1;
+            rebuild();
         }).pos(this.width / 2 - 152, this.height - 30).size(100, 20).build());
 
         addRenderableWidget(Button.builder(Component.literal("全部清空键位"), button -> {
@@ -219,14 +218,19 @@ public final class ChordConfigScreen extends Screen {
             if (event.isEscape()) {
                 capturing = -1;
             } else if (event.key() == InputConstants.KEY_DELETE) {
+                // 功能键显式解绑存 UNBOUND（null 会在保存/重载时被当作「用默认键」写回）
                 if (capturing < ChordConfig.MAX_SLOTS) {
                     slots.get(capturing).key = null;
-                } else if (capturing == 24) autoKey = null;
-                else if (capturing == 25) pedalKey = null;
-                else if (capturing == 26) latchHighKey = null;
-                else if (capturing == 27) latchLowKey = null;
+                } else if (capturing == 24) autoKey = ChordConfig.UNBOUND;
+                else if (capturing == 25) pedalKey = ChordConfig.UNBOUND;
+                else if (capturing == 26) latchHighKey = ChordConfig.UNBOUND;
+                else if (capturing == 27) latchLowKey = ChordConfig.UNBOUND;
                 capturing = -1;
                 dirty = true;
+            } else if (InputConstants.getKey(event).getType() != McCompat.keyboardType()
+                    || ChordConfig.isUnbound(InputConstants.getKey(event).getName())) {
+                // 无标准键码的键（只有 scancode / 无键名）：演奏态按键码匹配，无法绑定，忽略并继续等待
+                return true;
             } else {
                 String name = InputConstants.getKey(event).getName();
                 // 同键冲突：先清掉其他槽上的相同绑定（后绑优先）
@@ -235,10 +239,10 @@ public final class ChordConfigScreen extends Screen {
                         slot.key = null;
                     }
                 }
-                if (autoKey != null && autoKey.equals(name)) autoKey = null;
-                if (pedalKey != null && pedalKey.equals(name)) pedalKey = null;
-                if (latchHighKey != null && latchHighKey.equals(name)) latchHighKey = null;
-                if (latchLowKey != null && latchLowKey.equals(name)) latchLowKey = null;
+                if (name.equals(autoKey)) autoKey = ChordConfig.UNBOUND;
+                if (name.equals(pedalKey)) pedalKey = ChordConfig.UNBOUND;
+                if (name.equals(latchHighKey)) latchHighKey = ChordConfig.UNBOUND;
+                if (name.equals(latchLowKey)) latchLowKey = ChordConfig.UNBOUND;
                 if (capturing < ChordConfig.MAX_SLOTS) {
                     slots.get(capturing).key = name;
                 } else if (capturing == 24) autoKey = name;
@@ -303,10 +307,10 @@ public final class ChordConfigScreen extends Screen {
                 keyButtons[i].setMessage(keyButtonLabel(i));
             }
         }
-        if (autoKeyButton != null) autoKeyButton.setMessage(fnKeyLabel("自动", autoKey));
-        if (pedalKeyButton != null) pedalKeyButton.setMessage(fnKeyLabel("踏板", pedalKey));
-        if (latchHighButton != null) latchHighButton.setMessage(fnKeyLabel("高八度锁", latchHighKey));
-        if (latchLowButton != null) latchLowButton.setMessage(fnKeyLabel("低八度锁", latchLowKey));
+        if (autoKeyButton != null) autoKeyButton.setMessage(fnKeyLabel(24, "自动", autoKey));
+        if (pedalKeyButton != null) pedalKeyButton.setMessage(fnKeyLabel(25, "踏板", pedalKey));
+        if (latchHighButton != null) latchHighButton.setMessage(fnKeyLabel(26, "高八度锁", latchHighKey));
+        if (latchLowButton != null) latchLowButton.setMessage(fnKeyLabel(27, "低八度锁", latchLowKey));
     }
 
     private Component keyButtonLabel(int index) {
@@ -317,13 +321,13 @@ public final class ChordConfigScreen extends Screen {
         return Component.literal(keyDisplayName(key));
     }
 
-    private Component fnKeyLabel(String name, String key) {
-        return Component.literal(name + "：" + keyDisplayName(key));
+    private Component fnKeyLabel(int index, String name, String key) {
+        return Component.literal(name + "：" + (capturing == index ? "按键…" : keyDisplayName(key)));
     }
 
     /** 键名 → 短显示（key.keyboard.z → Z；未绑定 → 「—」）。 */
     static String keyDisplayName(String key) {
-        if (key == null || key.isBlank()) {
+        if (key == null || key.isBlank() || ChordConfig.isUnbound(key)) {
             return "—";
         }
         if (key.startsWith("key.keyboard.")) {

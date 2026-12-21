@@ -30,6 +30,9 @@ import java.util.stream.Stream;
  * （滚轮 + 点击跳转 + 拖拽跟随，拇指按可视比例定位）、「打开文件夹」按钮
  * （系统资源管理器直达 midi 目录，放完文件点「刷新」）。列表滚动自 0.7.15
  * 起行数随窗口高度自适应，不再截断文件列表。
+ *
+ * <p>文件列表与 MIDI 设备数只在打开界面与点「刷新」时扫描并缓存——滚轮/拖动滚动条/
+ * 搜索触发的 rebuild 不再每次读目录、枚举 MIDI 设备（后者在部分驱动上每次数十毫秒）。
  */
 public final class ChordMidiScreen extends Screen {
 
@@ -40,6 +43,11 @@ public final class ChordMidiScreen extends Screen {
     static final Path MIDI_DIR = FabricLoader.getInstance().getConfigDir().resolve("chord").resolve("midi");
 
     private List<Path> files = new ArrayList<>();
+    /** 缓存的本机 MIDI 输入设备数（打开/刷新时枚举）。 */
+    private int deviceCount;
+    /** 设备按钮及其当前显示的已连接设备名（后台连接完成后在 tick 里刷新文案）。 */
+    private Button deviceButton;
+    private String shownDeviceName;
     /** 当前过滤结果（init 按 {@link #filter} 重算）。 */
     private List<Path> shown = List.of();
 
@@ -59,11 +67,17 @@ public final class ChordMidiScreen extends Screen {
 
     ChordMidiScreen() {
         super(Component.literal("Chord MIDI"));
+        rescan();
+    }
+
+    /** 扫描 MIDI 目录与输入设备（仅打开界面与点「刷新」时）。 */
+    private void rescan() {
+        listFiles();
+        deviceCount = MidiInput.inputDevices().size();
     }
 
     @Override
     protected void init() {
-        listFiles();
         shown = shownFiles();
         buttonWidth = Math.min(240, this.width - 32);
         buttonX = this.width / 2 - buttonWidth / 2;
@@ -94,10 +108,12 @@ public final class ChordMidiScreen extends Screen {
         }
 
         // 实时 MIDI 输入设备：点击循环（设备1 → 设备2 → … → 关闭 → 设备1）
-        addRenderableWidget(Button.builder(Component.literal(widthTrim(midiDeviceLabel(), buttonWidth - 8)),
+        shownDeviceName = MidiInput.connectedDeviceName();
+        deviceButton = addRenderableWidget(Button.builder(Component.literal(widthTrim(midiDeviceLabel(), buttonWidth - 8)),
                 button -> {
                     MidiInput.cycle();
-                    button.setMessage(Component.literal(widthTrim(midiDeviceLabel(), buttonWidth - 8)));
+                    deviceCount = MidiInput.inputDevices().size();
+                    refreshDeviceButton();
                 }).pos(buttonX, 50).size(buttonWidth, 16).build());
 
         // 曲目列表（当前过滤结果）
@@ -121,7 +137,10 @@ public final class ChordMidiScreen extends Screen {
 
         // 底部：刷新 / 打开文件夹 / 关闭
         int bw = Math.min(88, (this.width - 20) / 3);
-        addRenderableWidget(Button.builder(Component.literal("刷新"), button -> rebuildWidgets())
+        addRenderableWidget(Button.builder(Component.literal("刷新"), button -> {
+                    rescan();
+                    rebuildWidgets();
+                })
                 .pos(this.width / 2 - bw * 3 / 2 - 6, this.height - 24).size(bw, 18).build());
         addRenderableWidget(Button.builder(Component.literal("打开文件夹"), button -> openFolder())
                 .pos(this.width / 2 - bw / 2, this.height - 24).size(bw, 18).build());
@@ -129,16 +148,54 @@ public final class ChordMidiScreen extends Screen {
                 .pos(this.width / 2 + bw / 2 + 6, this.height - 24).size(bw, 18).build());
     }
 
+    /** 后台连接完成/拔插后刷新设备按钮文案（只在已连接设备名变化时重设）。 */
+    @Override
+    public void tick() {
+        super.tick();
+        if (deviceButton != null && !java.util.Objects.equals(shownDeviceName, MidiInput.connectedDeviceName())) {
+            refreshDeviceButton();
+        }
+    }
+
+    private void refreshDeviceButton() {
+        shownDeviceName = MidiInput.connectedDeviceName();
+        deviceCount = MidiInput.lastDeviceCount();
+        if (deviceButton != null) {
+            deviceButton.setMessage(Component.literal(widthTrim(midiDeviceLabel(), buttonWidth - 8)));
+        }
+    }
+
     /**
-     * 在系统资源管理器打开 MIDI 目录（放完文件回游戏点「刷新」即可见）。
-     * 用 java.awt.Desktop 而非 MC 的 Util.OS——26.3 已移除其 openFile，Desktop 三版通用。
+     * 在系统文件管理器打开 MIDI 目录（放完文件回游戏点「刷新」即可见）。
+     * 直接调系统命令（macOS open / Windows explorer / Linux xdg-open）：MC 客户端以
+     * headless AWT 运行（macOS 上尤甚），java.awt.Desktop 在那里静默失效；
+     * 也不用 MC 的 Util.OS——26.3 已移除其 openFile。仅当系统命令失败时才回落 Desktop。
      */
     private void openFolder() {
         try {
             Files.createDirectories(MIDI_DIR);
-            java.awt.Desktop.getDesktop().open(MIDI_DIR.toFile());
         } catch (Exception ignored) {
-            // 打开失败静默：目录路径始终显示在空目录提示里
+            // 目录创建失败：下面的打开同样会失败，路径始终显示在空目录提示里
+        }
+        String dir = MIDI_DIR.toAbsolutePath().toString();
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        List<String> command;
+        if (os.contains("mac") || os.contains("darwin")) {
+            command = List.of("open", dir);
+        } else if (os.contains("win")) {
+            command = List.of("explorer", dir);
+        } else {
+            command = List.of("xdg-open", dir);
+        }
+        try {
+            new ProcessBuilder(command).redirectErrorStream(true)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+        } catch (Exception e) {
+            try {
+                java.awt.Desktop.getDesktop().open(MIDI_DIR.toFile());
+            } catch (Throwable ignored) {
+                // 打开失败静默：目录路径始终显示在空目录提示里
+            }
         }
     }
 
@@ -198,16 +255,24 @@ public final class ChordMidiScreen extends Screen {
             return;
         }
         double ratio = (mouseY - trackTop() - thumb / 2.0) / (track - thumb);
-        scrollRow = Math.max(0, Math.min(movable, (int) Math.round(ratio * movable)));
-        rebuildWidgets();
+        setScrollRow(Math.max(0, Math.min(movable, (int) Math.round(ratio * movable))));
+    }
+
+    /** 滚动到指定行；行号未变（拖动中的像素级移动）不重建控件。 */
+    private void setScrollRow(int row) {
+        if (row != scrollRow) {
+            scrollRow = row;
+            rebuildWidgets();
+        }
     }
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
         if (maxScroll() > 0) {
-            int step = scrollY > 0 ? ROWS_PER_NOTCH : -ROWS_PER_NOTCH;
-            scrollRow = Math.max(0, Math.min(maxScroll(), scrollRow - step));
-            rebuildWidgets();
+            if (scrollY != 0) {
+                int step = scrollY > 0 ? ROWS_PER_NOTCH : -ROWS_PER_NOTCH;
+                setScrollRow(Math.max(0, Math.min(maxScroll(), scrollRow - step)));
+            }
             return true;
         }
         return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
@@ -241,9 +306,10 @@ public final class ChordMidiScreen extends Screen {
     }
 
     /** 设备选择按钮文案：已连接显示设备名（未连接显示 MIDI 输入设备数）。 */
-    private static String midiDeviceLabel() {
+    private String midiDeviceLabel() {
         String name = MidiInput.connectedDeviceName();
-        int count = MidiInput.inputDevices().size();
+        // 后台重扫会更新设备数（热插拔后自动连上时文案不再自相矛盾）
+        int count = Math.max(deviceCount, MidiInput.lastDeviceCount());
         String hint = "点击" + (name != null ? "切换" : "连接") + " · 本机检出 " + count + " 个输入设备";
         return "MIDI 输入：" + (name != null ? name : "未连接") + "（" + hint + "）";
     }

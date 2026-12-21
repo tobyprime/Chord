@@ -10,7 +10,7 @@ import io.netty.buffer.ByteBufInputStream;
 import io.netty.buffer.ByteBufOutputStream;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
-import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
+import net.fabricmc.fabric.api.networking.v1.PacketSender;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
@@ -218,19 +218,35 @@ public final class ChordPayloads {
     }
 
     public static void init() {
-        PayloadTypeRegistry.serverboundPlay().register(ChordNotePayload.TYPE, ChordNotePayload.CODEC);
-        PayloadTypeRegistry.serverboundPlay().register(ChordAutoPayload.TYPE, ChordAutoPayload.CODEC);
-        PayloadTypeRegistry.serverboundPlay().register(ChordPedalPayload.TYPE, ChordPedalPayload.CODEC);
-        PayloadTypeRegistry.clientboundPlay().register(ChordSyncPayload.TYPE, ChordSyncPayload.CODEC);
-        PayloadTypeRegistry.clientboundPlay().register(ChordPolyPayload.TYPE, ChordPolyPayload.CODEC);
-        PayloadTypeRegistry.clientboundPlay().register(ChordEnterPayload.TYPE, ChordEnterPayload.CODEC);
+        // 1.21.x 与 26.x 的注册表方法名不同（playC2S/serverboundPlay），收敛在 McCompat
+        McCompat.registerPayloadTypes();
 
-        ClientPlayNetworking.registerGlobalReceiver(ChordSyncPayload.TYPE, (payload, context) ->
-                context.client().execute(() -> PlayState.onSync(payload.data())));
-        ClientPlayNetworking.registerGlobalReceiver(ChordPolyPayload.TYPE, (payload, context) ->
-                context.client().execute(() -> PlayState.onPoly(payload.data())));
-        ClientPlayNetworking.registerGlobalReceiver(ChordEnterPayload.TYPE, (payload, context) ->
-                context.client().execute(() -> PlayState.onEnterRemote(payload.data())));
+        // 回调在网络线程入队、客户端线程执行：中间若已断线/换服，上一段连接的载荷一律丢弃，
+        // 避免在 resetConnection 之后把旧服的乐器表/进入指令应用到新连接上
+        ClientPlayNetworking.registerGlobalReceiver(ChordSyncPayload.TYPE, (payload, context) -> {
+            PacketSender connection = context.responseSender();
+            context.client().execute(() -> {
+                if (isCurrentConnection(connection)) {
+                    PlayState.onSync(payload.data());
+                }
+            });
+        });
+        ClientPlayNetworking.registerGlobalReceiver(ChordPolyPayload.TYPE, (payload, context) -> {
+            PacketSender connection = context.responseSender();
+            context.client().execute(() -> {
+                if (isCurrentConnection(connection)) {
+                    PlayState.onPoly(payload.data());
+                }
+            });
+        });
+        ClientPlayNetworking.registerGlobalReceiver(ChordEnterPayload.TYPE, (payload, context) -> {
+            PacketSender connection = context.responseSender();
+            context.client().execute(() -> {
+                if (isCurrentConnection(connection)) {
+                    PlayState.onEnterRemote(payload.data());
+                }
+            });
+        });
 
         // 换服/断线时清空握手状态：sync 由新服务器在其上报注册频道后重新下发，
         // 避免上一个服务器的乐器表残留造成「已启用」误判
@@ -243,26 +259,42 @@ public final class ChordPayloads {
         sendNote(instrumentId, semitone, chord.protocol.NotePayload.DEFAULT_VELOCITY, flags);
     }
 
+    /** 发送音符；未连接/服务端未注册频道/断线瞬间一律静默丢弃（不能打断调用方的清理流程）。 */
     public static void sendNote(int instrumentId, int semitone, int velocity, int flags) {
-        ClientPlayNetworking.send(new ChordNotePayload(instrumentId, semitone, velocity, flags));
+        trySend(ChordNotePayload.TYPE, new ChordNotePayload(instrumentId, semitone, velocity, flags));
     }
 
     /** 发送自动演奏通告；断线瞬间可能未连接，静默吞掉。 */
     public static void sendAuto(int action, String title) {
-        try {
-            ClientPlayNetworking.send(new ChordAutoPayload(action, title));
-        } catch (Exception ignored) {
-            // 未连接到服务器
-        }
+        trySend(ChordAutoPayload.TYPE, new ChordAutoPayload(action, title));
     }
 
     /** 发送延音踏板事件；断线瞬间可能未连接，静默吞掉。 */
     public static void sendPedal(boolean down) {
+        trySend(ChordPedalPayload.TYPE, new ChordPedalPayload(
+                down ? chord.protocol.PedalPayload.ACTION_DOWN : chord.protocol.PedalPayload.ACTION_UP));
+    }
+
+    private static void trySend(CustomPacketPayload.Type<?> type, CustomPacketPayload payload) {
         try {
-            ClientPlayNetworking.send(new ChordPedalPayload(
-                    down ? chord.protocol.PedalPayload.ACTION_DOWN : chord.protocol.PedalPayload.ACTION_UP));
-        } catch (Exception ignored) {
-            // 未连接到服务器
+            if (ClientPlayNetworking.canSend(type)) {
+                ClientPlayNetworking.send(payload);
+            }
+        } catch (IllegalStateException ignored) {
+            // 未连接到服务器（断线/切子服的清理路径）
+        }
+    }
+
+    /**
+     * 入队时的连接是否仍是当前连接。Fabric 的 Context.responseSender() 就是该连接的
+     * ClientPlayNetworkAddon 本身，getSender() 返回当前连接的同一 addon（已对照
+     * fabric-networking-api-v1 5.1.x / 6.3.x / 6.4.x 字节码确认），引用相等即同一连接。
+     */
+    private static boolean isCurrentConnection(PacketSender connection) {
+        try {
+            return ClientPlayNetworking.getSender() == connection;
+        } catch (IllegalStateException e) {
+            return false; // 已断线
         }
     }
 

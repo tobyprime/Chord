@@ -4,7 +4,7 @@ import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.loader.api.FabricLoader;
 
 /**
- * allinone 入口：一个 jar 支持 1.21.11 / 26.2 / 26.3。
+ * allinone 入口：一个 jar 支持 1.21.11 / 26.1.2 / 26.2 / 26.3。
  *
  * <p>jar 内同时携带两套版本化字节码（chord.v1211.client.* = 1.21.x intermediary
  * 命名、chord.v26.client.* = 26.x 官方命名，互不重叠），这里探测真实游戏版本后
@@ -26,7 +26,7 @@ public final class AllInOne implements ClientModInitializer {
         }
     }
 
-    /** minecraft 模组的版本串（"1.21.11" / "26.2" / "26.3"）。 */
+    /** minecraft 模组的版本串（"1.21.11" / "26.1.2" / "26.2" / "26.3"）。 */
     static String mcVersion() {
         return FabricLoader.getInstance().getModContainer("minecraft")
                 .map(c -> c.getMetadata().getVersion().getFriendlyString())

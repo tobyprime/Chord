@@ -2,7 +2,6 @@ package chord.client;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
-import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.fabricmc.fabric.api.event.player.UseItemCallback;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
@@ -32,36 +31,25 @@ public final class ChordClient implements ClientModInitializer {
     public static final KeyMapping.Category CHORD_CATEGORY =
             KeyMapping.Category.register(Identifier.fromNamespaceAndPath("chord", "instrument"));
 
-    /**
-     * 输入类型：26.3 起 InputConstants.Type.KEYSYM 改名 KEYBOARD（枚举值等价）。
-     * 按名称探测让同一份字节码跨 26.2/26.3 运行（allinone jar 不需要 26.3 overlay）。
-     */
-    static InputConstants.Type keyType() {
-        try {
-            return InputConstants.Type.valueOf("KEYBOARD");
-        } catch (IllegalArgumentException e) {
-            return InputConstants.Type.valueOf("KEYSYM");
-        }
-    }
-
     @Override
     public void onInitializeClient() {
         ChordPayloads.init();
 
         config = ChordConfig.load();
         applyInputConfig();
-        MidiInput.init(); // 实时 MIDI：按 chord.json 连接 + 周期重扫（插拔自动回连）
+        // 实时 MIDI 不在启动时初始化：首次进入演奏态或打开 MIDI 中心时才懒加载并扫描设备
+        //（PlayState.tick → MidiInput.setActive），空闲时暂停轮询
 
         // 演奏配置页入口（默认 J，任意时刻可开；正在演奏时打开会照常松开按住的音）
-        configKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+        configKey = McCompat.registerKeyMapping(new KeyMapping(
                 "key.chord.config",
-                keyType(),
-                keyCode("key.keyboard.j"),
+                McCompat.keyboardType(),
+                keyCodeOf(null, "key.keyboard.j"),
                 CHORD_CATEGORY));
         net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents.END_CLIENT_TICK
                 .register(client -> {
                     while (configKey.consumeClick()) {
-                        client.setScreenAndShow(new ChordConfigScreen(config));
+                        McCompat.setScreen(client, new ChordConfigScreen(config));
                     }
                 });
 
@@ -117,16 +105,33 @@ public final class ChordClient implements ClientModInitializer {
     }
 
     /**
-     * 键名（"key.keyboard.z"）→ 键码；空/非法回落 defaultName。
+     * 键名（"key.keyboard.z"）→ 键码；空/非法回落 defaultName；显式解绑
+     * （{@link ChordConfig#UNBOUND}）→ InputConstants.UNKNOWN（不匹配任何按键）。
      * 一律运行时解析：26.3 起键码整体重编号（弃 GLFW），KEY_* 常量内联会跨版本错位。
+     * chord.json 里的坏键名不能打崩启动：解析失败一律回落默认键。
      */
     static int keyCodeOf(String keyName, String defaultName) {
-        return keyCode(keyName == null || keyName.isBlank() ? defaultName : keyName);
+        if (ChordConfig.isUnbound(keyName)) {
+            return InputConstants.UNKNOWN.getValue();
+        }
+        if (keyName != null && !keyName.isBlank()) {
+            try {
+                return keyCode(keyName);
+            } catch (RuntimeException e) {
+                // 非法键名：回落默认
+            }
+        }
+        return keyCode(defaultName);
     }
 
     /** 键名 → 键码（非法名抛异常，调用方兜底）。 */
     static int keyCode(String name) {
-        int value = InputConstants.getKey(name).getValue();
+        InputConstants.Key key = InputConstants.getKey(name);
+        if (key.getType() != McCompat.keyboardType()) {
+            // scancode.* / key.mouse.* 的数值不在键盘键码空间里，按非法键名处理
+            throw new IllegalArgumentException("非键盘键: " + name);
+        }
+        int value = key.getValue();
         if (value == InputConstants.UNKNOWN.getValue()) {
             throw new IllegalArgumentException("未知键名: " + name);
         }

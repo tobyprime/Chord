@@ -64,11 +64,14 @@ loom {
 sourceSets.main.java.setSrcDirs([generatedMainJavaDir])
 sourceSets.main.resources.setSrcDirs([generatedMainResourcesDir])
 
+// 单测：共享 fabric/src/test/java，每个 MC 版本各跑一遍（纯逻辑，不启动游戏）
+sourceSets.test.java.setSrcDirs([new File(moduleRoot, 'src/test/java')])
+
 // ---- allinone 支持：同一份源码再编译一份到版本化包名 chord.v1211.client（随 remapJar 一起重映射）----
 def mvPackage = 'chord.v1211.client'
 def mvSrcDir = file("${buildDir}/generated/mvSrc")
 
-tasks.register('syncMvSources', Copy) {
+tasks.register('syncMvSources', Sync) {
     dependsOn(syncVersionedMainSources)
     from(generatedMainJavaDir) {
         include '**/*.java'
@@ -91,12 +94,29 @@ tasks.named('compileJava') {
     dependsOn(syncVersionedMainSources, syncMvSources)
 }
 
-// 从 remapJar 产物（intermediary 命名）提取版本化副本（fabric-allinone 汇集用）
-tasks.register('exportMvClasses', Copy) {
-    dependsOn(tasks.named('remapJar'))
-    from({ zipTree(tasks.named('remapJar').get().archiveFile.get().asFile) })
+// 版本化副本单独打包 + 单独重映射（intermediary 命名），只供 fabric-allinone 汇集；
+// 单版本发布 jar（jar/remapJar）不再携带这份重复字节码
+def mvJar = tasks.register('mvJar', Jar) {
+    dependsOn(tasks.named('classes'))
+    from(sourceSets.main.output) {
+        include 'chord/v1211/**'
+    }
+    archiveFileName = "${artifactBaseName}-mv-dev.jar"
+    destinationDirectory = layout.buildDirectory.dir('mv')
+}
+
+def remapMvJar = tasks.register('remapMvJar', net.fabricmc.loom.task.RemapJarTask) {
+    dependsOn(mvJar)
+    inputFile = mvJar.flatMap { it.archiveFile }
+    archiveFileName = "${artifactBaseName}-mv.jar"
+    destinationDirectory = layout.buildDirectory.dir('mv')
+}
+
+tasks.register('exportMvClasses', Sync) {
+    dependsOn(remapMvJar)
+    from({ zipTree(remapMvJar.get().archiveFile.get().asFile) })
     include 'chord/v1211/**'
-    into(rootProject.file('build/allinone-classes/v1211'))
+    into(layout.buildDirectory.dir('allinone-classes'))
 }
 tasks.named('processResources') {
     dependsOn(syncVersionedMainSources)
@@ -109,6 +129,14 @@ dependencies {
     modImplementation "net.fabricmc.fabric-api:fabric-api:${fabricApiVersion}"
     // protocol 模块类直接打进 mod jar（纯 Java 无 MC 引用，无需重映射）
     implementation project(':protocol')
+
+    testImplementation platform('org.junit:junit-bom:5.13.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+test {
+    useJUnitPlatform()
 }
 
 processResources {
@@ -139,6 +167,8 @@ java {
 jar {
     // 执行期再取 protocol 产物（跨项目 sourceSets 不能在配置期访问）
     from({ project(':protocol').extensions.getByType(org.gradle.api.tasks.SourceSetContainer).getByName('main').output })
+    // allinone 专用的版本化副本不进单版本 jar（由 mvJar/remapMvJar 单独产出）
+    exclude 'chord/v1211/**'
 }
 
 // remapJar 才是发布产物；jar 是中间产物（mojmap 命名）
